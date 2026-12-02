@@ -151,6 +151,16 @@ pub const Gallery = struct {
             defer ui.end(c);
             sidebar.view(g, c);
             g.content(c);
+            // The window's own buttons, at its top right: the DWM draws no
+            // non-client area for this window, so the app draws them.
+            if (comptime !web and @import("builtin").os.tag == .windows) {
+                if (g.window) |win| {
+                    const buttons = 3 * kit.caption.width;
+                    const bar = ui.div(c).row().fixed().offset(c.size.w - buttons, 0).h(kit.caption.height).itemsStretch().layer(1);
+                    defer bar.end();
+                    kit.captionButtons(c, win, .{});
+                }
+            }
         }
         g.palette.overlay(g, c);
     }
@@ -499,9 +509,27 @@ pub fn main(init: std.process.Init) !void {
         .title = "Gallery",
         .width = 1040,
         .height = 700,
-        .min_width = 600,
+        // Below the phone's breakpoint (`phone.compact`: `size.w < 600`), so
+        // the narrow layout is reachable — a minimum at the breakpoint itself
+        // would pin the window at the widest "compact" width and never let the
+        // layout switch.
+        .min_width = 420,
         .min_height = 400,
         .title_bar = .hidden,
+        // The Windows page's "This window" card is about this window, so it is
+        // made with a material already: Mica where the build can draw it. That
+        // card never retargets — the second window has a card of its own.
+        //
+        // Whether it presents through DirectComposition is decided here, once,
+        // from that material — it cannot change later, which is why the card
+        // can switch the material freely and `.none` still comes back.
+        .backdrop = g.windows.host_backdrop,
+        // No cover: the material is the background, and the view's own cards
+        // and panels sit on it. A cover near 1 makes the window an ordinary
+        // opaque surface and the material invisible, which is not what a page
+        // about materials should open on. The Backdrop card raises it when the
+        // user wants to see what a cover does.
+        .backdrop_tint = .{ .opacity = g.windows.host_cover },
         .content = .{ .view = .init(&g, Gallery.view) },
     });
     g.window = win;

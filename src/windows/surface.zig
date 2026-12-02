@@ -99,6 +99,13 @@ pub const Surface = struct {
     /// Set when there is no Direct3D 11 renderer to draw with, so that the
     /// canvas is not kept trying.
     no_gpu: bool = false,
+    /// How many times a swap chain has been asked for and refused. A creation
+    /// that fails is retried by the next frame — that is what makes a material
+    /// switched off and on again come back — but a window that can never have
+    /// one must stop asking, or it retries at frame rate and fills the log with
+    /// the same line. Past the limit the window is left to the canvas and the
+    /// failure was already reported once.
+    chain_tries: u8 = 0,
     /// A size arrived that no frame has been built for yet.
     size_dirty: bool = false,
     /// The client area is being worked out again: the call that does it can
@@ -159,7 +166,7 @@ pub const Surface = struct {
         // WM_KEYUP and WM_SYSKEYUP reach the view (surface_win_keys.zig).
         self.ctx.key_up_supported = true;
         // No theme background under a transparent window's view.
-        self.ctx.transparent_root = window.transparent;
+        self.ctx.transparent_root = window.transparent or window.composition;
         // Diagnostics, off unless asked for: which presenter draws the frame,
         // how many threads draw it, and F12 dumping the canvas.
         self.no_d3d = envFlag("NANOUI_NO_D3D");
@@ -249,6 +256,21 @@ pub const Surface = struct {
     pub fn buildFrame(self: *Surface) void {
         if (self.size.w <= 0 or self.size.h <= 0) return;
         const c = &self.ctx;
+        // A backdrop's cover can change between frames (a slider), and it is
+        // the view's own background alpha, not the DWM's: read it per frame.
+        //
+        // Only a composition window can have its root vanish into the DWM's
+        // layer at all. Any other window paints the theme's background, so
+        // `transparent_root` false is what makes `root_alpha` moot — and both
+        // are set here, together, so they cannot drift.
+        c.transparent_root = self.window.transparent or self.window.composition;
+        // How much of the theme's own background sits over the DWM's material,
+        // 0 to 1: at 0 the material is the whole background, at 1 the window is
+        // an ordinary opaque surface. One number, one meaning — the window's
+        // own `opacity` does not enter it. A material window has no alpha of
+        // its own to give: the system draws the material, and the only thing
+        // this window can do is cover it with its own background.
+        c.root_alpha = if (self.window.backdrop.isMaterial()) self.window.backdrop_tint.opacity else 0;
         const now = clock.now();
         const raw_dt: f32 = if (self.last_frame_time > 0) @floatCast(@min(now - self.last_frame_time, 1.0)) else 1.0 / 60.0;
         const dt: f32 = if (self.last_frame_time > 0) @floatCast(@min(now - self.last_frame_time, 0.1)) else 1.0 / 60.0;
@@ -411,6 +433,18 @@ pub const Surface = struct {
                 // for it, leaving the window showing that until a resize sized
                 // it back. The size it had stands, and the restore's WM_SIZE
                 // (or the paint's own read) picks up the real one again.
+                // A size arriving during the modal loop is a resize, not the
+                // move that opened it: the presenter defers its swap chain to
+                // the loop's end and drops vsync for the duration.
+                //
+                // `dragging` is the whole condition, and it has to be: the
+                // modal loop is the only thing that ends a resize, and a
+                // `WM_SIZE` from anywhere else — a maximise, a `SetWindowPos`,
+                // a restore — never enters one. Setting the flag outside the
+                // loop left it raised for good, which deferred `ResizeBuffers`
+                // forever and kept vsync off: the stretched last frame is the
+                // trail that followed the window.
+                if (self.presenter) |*p| p.resizing = d3d.deferResize(self.dragging);
                 if (w.IsIconic(h) == 0) _ = self.updateSize(h);
                 self.trace("WM_SIZE wp={d}: {d:.0}x{d:.0} at {d:.2}", .{ wp, self.size.w, self.size.h, self.scale });
                 if (self.last_frame_time == 0) {
@@ -419,7 +453,13 @@ pub const Surface = struct {
                 } else {
                     self.size_dirty = true;
                     // A transparent window gets no WM_PAINT to build it in.
-                    if (self.window.transparent) self.requestFrame() else if (self.hwnd()) |hh| _ = w.InvalidateRect(hh, null, 0);
+                    // A window with no redirection surface gets no `WM_PAINT`
+                    // worth having: `InvalidateRect` marks a surface that is not
+                    // there, so the frame would never be drawn. It is the
+                    // window's way of presenting that decides this, not the
+                    // material — a composition window without one still has
+                    // nowhere for GDI to put a frame.
+                    if (self.window.transparent or self.window.composition) self.requestFrame() else if (self.hwnd()) |hh| _ = w.InvalidateRect(hh, null, 0);
                 }
             },
             // A drag resize begins and ends: between them frames present at
@@ -430,11 +470,11 @@ pub const Surface = struct {
                 // begin before the first frame made one.
                 const begin = msg == w.WM_ENTERSIZEMOVE;
                 self.dragging = begin;
-                if (self.presenter) |*p| {
-                    p.resizing = begin;
-                    // The size the drag ended on, in one ResizeBuffers.
-                    if (!begin) p.endResize();
-                }
+                // `WM_ENTERSIZEMOVE` covers a move as well as a resize, and
+                // only a resize should turn vsync off and defer the swap
+                // chain: a move reshapes nothing. `WM_SIZE` is what tells the
+                // two apart, so it is there that the presenter is told.
+                if (self.presenter) |*p| if (!begin) p.endResize();
                 if (!begin) self.requestFrame();
             },
             w.WM_TIMER => if (wp == later_timer) {
